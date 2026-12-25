@@ -1,4 +1,4 @@
-# mpv-stbx (Statebox Core for mpv)
+# mpv-stbx v1.0 (Statebox Core for mpv)
 
 An all-in-one, event-driven core script for **mpv** that unifies session state persistence, smart watch-later/resume, playlist management, bookmarks, seek undo/redo, color menus, and non-Latin/non-QWERTY keyboard layout remapping into a single lightweight core.
 
@@ -17,7 +17,7 @@ An all-in-one, event-driven core script for **mpv** that unifies session state p
 | **Playlist Saver & Custom Naming** | Lets you save and reload `.m3u8` playlists on the fly with a custom name prompt (uses the included `uosc`-enhanced `user-input.lua`). |
 | **Event-Driven Seek Undo / Redo** | Fixes accidental seeks instantly without the CPU overhead or periodic timers of heavier undo/redo scripts. |
 | **Bookmarks (`uosc` Menu)** | Lets you mark, merge, and jump back to key moments in long videos using clean chapter-style bookmarks. |
-| **Color & Quality Menu** | Gives quick `uosc` menu controls to tweak or reset brightness, contrast, saturation, gamma, and hue without memorizing keybinds. |
+| **Color & Quality Menu** | Gives quick `uosc` menu controls to tweak or reset contrast, brightness, gamma, saturation, sharpness, and deband without memorizing keybinds. |
 | **Keyboard Layout Remapper (`layouts/`)** | Fixes broken mpv shortcuts when your OS keyboard is set to Arabic (101/102/AZERTY), French AZERTY, German QWERTZ, Russian, Ukrainian, Persian, or Greek — **100% config-driven, without editing the script**. |
 | **Alpha Background Switcher** | Lets you cycle solid background colors (black, white, gray, etc.) behind transparent/alpha videos or renders. |
 | **Repeatable Frame Stepping** | Smooth, delay-controlled frame-by-frame forward/backward stepping (`.` / `,`) for precise inspection. |
@@ -32,7 +32,7 @@ An all-in-one, event-driven core script for **mpv** that unifies session state p
   - `user-input.lua` — *(optional, enhanced for `uosc`)* a customized version of `mpv-user-input` improved specifically for seamless **`uosc` UI integration** (clean `uosc`-matched ASS/OSD styling, responsive OSD scaling, and smooth text prompts for custom playlist names & notes)
   - `mpv-stbx.conf` — main settings
   - `stbx_layouts.conf` — default Arabic 101 layout (plus 9 ready-made layouts in [`layouts/`](layouts/))
-- **Recommended:** [uosc](https://github.com/tomasklausen/uosc) — required for interactive menus (Color & Quality, Remove Bookmark, Background Picker, and `uosc.conf` control buttons)
+- **Recommended:** [uosc](https://github.com/tomasklaen/uosc) — required for interactive menus (Color & Quality, Remove Bookmark, Background Picker, and `uosc.conf` control buttons)
 
 ## Installation
 
@@ -111,7 +111,7 @@ This project builds on and respects the work of the mpv open-source community:
 - **Text Input Prompts (`user-input.lua`):** Originally created by **CogentRedTester** ([mpv-user-input](https://github.com/CogentRedTester/mpv-user-input), MIT License), modified for seamless `uosc` UI integration.
 - **Seek Undo / Redo:** Inspired by community seek undo/redo scripts such as **Eisa01**'s [mpv-undoredo](https://github.com/Eisa01/mpv-scripts), rewritten in a simplified, event-driven form with zero periodic timers.
 - **Playlist & Autoload Concepts:** Inspired by mpv's built-in `autoload.lua` and **jonniek**'s [mpv-playlistmanager](https://github.com/jonniek/mpv-playlistmanager).
-- **UI Menus:** Designed for integration with **tomasklausen**'s [uosc](https://github.com/tomasklausen/uosc).
+- **UI Menus:** Designed for integration with **tomasklaen**'s [uosc](https://github.com/tomasklaen/uosc).
 
 ## License
 

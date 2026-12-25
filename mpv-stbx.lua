@@ -1,5 +1,5 @@
 -- ==============================================================================
--- mpv-stbx (Statebox Core for mpv)
+-- mpv-stbx v1.0 (Statebox Core for mpv)
 -- Massively expanded, optimized, and rewritten by Aimad-LQ
 -- Property persistence logic based on mpv-persist-properties by d87
 -- Licensed under the MIT License
@@ -33,6 +33,7 @@
 --   save-playlist (CTRL+p), save-playlist-custom (ctrl+alt+p)
 --
 -- User-Data Properties:
+--   user-data/stbx/version (current mpv-stbx script version)
 --   user-data/stbx/active-source (generic active source URL for local proxies/streams)
 --   user-data/statebox/saved-playlist-active (yes|no)
 --   user-data/statebox/playlist-locked (bool, external lock flag)
@@ -41,9 +42,14 @@
 -- ==============================================================================
 -- Options & Configuration
 -- ==============================================================================
+local mp = require("mp")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
 local opt = require("mp.options")
+
+local SCRIPT_VERSION = "1.0"
+mp.set_property("user-data/stbx/version", SCRIPT_VERSION)
+mp.commandv("script-message", "stbx-version", SCRIPT_VERSION)
 
 -- standard functions
 local t_insert = table.insert
@@ -954,10 +960,9 @@ if global_settings["auto_next_active"] ~= nil then
 end
 
 local function apply_auto_next()
-    if auto_next_active then
-        mp.set_property("keep-open", "yes")
-    else
-        mp.set_property("keep-open", "always")
+    local target = auto_next_active and "yes" or "always"
+    if mp.get_property("keep-open") ~= target then
+        mp.set_property("keep-open", target)
     end
     mp.commandv("script-message-to", "uosc", "set", "auto_next", auto_next_active and "yes" or "no")
 end
@@ -1856,6 +1861,15 @@ mp.add_key_binding(nil, "open_bg_menu", open_bg_menu)
 -- ==============================================================================
 -- UOSC Integration
 -- ==============================================================================
+local function sync_uosc_properties()
+    mp.commandv("script-message-to", "uosc", "set", "auto_next", auto_next_active and "yes" or "no")
+    mp.commandv("script-message-to", "uosc", "set", "auto_sort", auto_sort_active and "yes" or "no")
+    mp.commandv("script-message-to", "uosc", "set", "smart_pause", smart_pause_active and "yes" or "no")
+    mp.commandv("script-message-to", "uosc", "set", "panscan", panscan_active and "yes" or "no")
+end
+
+mp.register_script_message("uosc-version", sync_uosc_properties)
+
 mp.register_script_message("set", function(prop, value)
     if prop == "auto_next" then
         if (value == "yes") ~= auto_next_active then
@@ -1884,16 +1898,11 @@ register_on_file_loaded(function()
     end
 
     if is_image then
-        if not auto_next_active then
-            auto_next_active = true
-            apply_auto_next()
-        end
+        auto_next_active = true
     else
-        if auto_next_active ~= saved_state then
-            auto_next_active = saved_state
-            apply_auto_next()
-        end
+        auto_next_active = saved_state
     end
+    apply_auto_next()
 end)
 
 register_on_file_loaded(function()
@@ -2040,12 +2049,14 @@ local function ensure_dir_exists(dir_path)
     if not dir_path or dir_path == "" or utils.file_info(dir_path) then
         return
     end
+    local args
     if is_win_os then
         local win_dir = dir_path:gsub("/", "\\")
-        utils.subprocess({ args = { "cmd", "/c", "mkdir", win_dir }, cancellable = false })
+        args = { "cmd", "/c", "mkdir", win_dir }
     else
-        utils.subprocess({ args = { "mkdir", "-p", dir_path }, cancellable = false })
+        args = { "mkdir", "-p", dir_path }
     end
+    mp.command_native({ name = "subprocess", playback_only = false, args = args })
 end
 
 local function extract_clean_series_name(raw_name)
@@ -2337,7 +2348,6 @@ if o.enable_color_menu == "yes" then
         -- Runtime state
         local menu_open = false
         local curtain_hidden = false
-        local base_opacity_loaded = false
         local base_opacity = ""
 
         local PARAMS = {
@@ -2413,7 +2423,7 @@ if o.enable_color_menu == "yes" then
                 step = 5,
                 big_step = 15,
                 fine_step = 0.1,
-                default = 48,
+                default = 32,
                 min = 0,
                 max = 4096,
                 decimals = 0,
@@ -2429,7 +2439,7 @@ if o.enable_color_menu == "yes" then
         local ITEM_ACTIONS = {
             { name = "dec", icon = "remove", label = "Decrease (Left / Ctrl fine / Shift fast)" },
             { name = "inc", icon = "add", label = "Increase (Right / Ctrl fine / Shift fast)" },
-            { name = "reset", icon = "restart_alt", label = "Reset (Backspace)" },
+            { name = "reset", icon = "restart_alt", label = "Reset (Del / R)" },
         }
 
         local function round_to(val, decimals)
@@ -2476,39 +2486,40 @@ if o.enable_color_menu == "yes" then
             return s
         end
 
-        local function load_base_opacity()
-            if base_opacity_loaded then
-                return
-            end
-            base_opacity_loaded = true
+        local conf_opacity_loaded = false
+        local conf_opacity = ""
 
+        local function load_base_opacity()
             local opts = mp.get_property_native("script-opts") or {}
-            if opts["uosc-opacity"] and opts["uosc-opacity"] ~= "" then
+            if opts["uosc-opacity"] ~= nil then
                 base_opacity = opts["uosc-opacity"]
                 return
             end
 
-            local conf_path = mp.command_native({ "expand-path", "~~/script-opts/uosc.conf" })
-            local f = conf_path and io.open(conf_path, "r")
-            if not f then
-                return
-            end
-            for line in f:lines() do
-                local val = line:match("^%s*opacity%s*=%s*(.-)%s*$")
-                if val then
-                    base_opacity = val
+            if not conf_opacity_loaded then
+                conf_opacity_loaded = true
+                local conf_path = mp.command_native({ "expand-path", "~~/script-opts/uosc.conf" })
+                local f = conf_path and io.open(conf_path, "r")
+                if f then
+                    for line in f:lines() do
+                        local val = line:match("^%s*opacity%s*=%s*(.-)%s*$")
+                        if val then
+                            conf_opacity = val
+                        end
+                    end
+                    f:close()
                 end
             end
-            f:close()
+            base_opacity = conf_opacity
         end
 
         local function set_curtain_hidden(hide)
             if hide == curtain_hidden then
                 return
             end
-            load_base_opacity()
 
             if hide then
+                load_base_opacity()
                 local parts = {}
                 for entry in base_opacity:gmatch("[^,]+") do
                     if not entry:match("^%s*curtain%s*=") and not entry:match("^%s*menu%s*=") then
@@ -2559,13 +2570,13 @@ if o.enable_color_menu == "yes" then
             return {
                 type = MENU_TYPE,
                 title = "Color & Quality",
-                footnote = "←/→ adjust  •  Ctrl fine  •  Shift fast  •  BS reset",
+                footnote = "←/→ adjust  •  Ctrl fine  •  Shift fast  •  Del/R reset",
                 search_style = "disabled",
                 item_actions_place = "outside",
                 keep_open = true,
                 items = items,
                 callback = { SCRIPT_NAME, CALLBACK_MSG },
-                bind_keys = { "left", "right", "shift+left", "shift+right", "ctrl+left", "ctrl+right", "bs" },
+                bind_keys = { "r" },
             }
         end
 
@@ -2701,7 +2712,7 @@ if o.enable_color_menu == "yes" then
                     adjust_prop(val, -resolve_step(p, event.ctrl, event.shift), false)
                 elseif event.key == "right" then
                     adjust_prop(val, resolve_step(p, event.ctrl, event.shift), false)
-                elseif event.key == "bs" then
+                elseif event.key == "del" or event.key == "r" then
                     reset_prop(val, false)
                 end
             end
