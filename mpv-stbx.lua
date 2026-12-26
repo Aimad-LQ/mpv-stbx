@@ -133,6 +133,75 @@ local temp_dir = os.getenv("TEMP") or os.getenv("TMP") or os.getenv("TMPDIR") or
 local lock_path = utils.join_path(temp_dir, "mpv_master.lock")
 local is_master = false
 
+local is_windows_os = os.getenv("windir") ~= nil or os.getenv("WINDIR") ~= nil
+
+-- Zero-subprocess FFI PID checker for LuaJIT (Windows, Linux, macOS), with fallback for non-JIT Lua 5.1/5.2 builds
+local ffi_check_pid_alive = nil
+do
+    local ok, ffi_mod = pcall(require, "ffi")
+    if ok and ffi_mod then
+        if is_windows_os then
+            local def_ok, kernel32 = pcall(function()
+                ffi_mod.cdef([[
+                    void* OpenProcess(unsigned long dwDesiredAccess, int bInheritHandle, unsigned long dwProcessId);
+                    int GetExitCodeProcess(void* hProcess, unsigned long* lpExitCode);
+                    int QueryFullProcessImageNameW(void* hProcess, unsigned long dwFlags, uint16_t* lpExeName, unsigned long* lpdwSize);
+                    int CloseHandle(void* hObject);
+                ]])
+                return ffi_mod.load("kernel32")
+            end)
+            if def_ok and kernel32 then
+                local exit_code_buf = ffi_mod.new("unsigned long[1]")
+                local path_len_buf = ffi_mod.new("unsigned long[1]")
+                local path_wbuf = ffi_mod.new("uint16_t[512]")
+                local s_char = string.char
+                ffi_check_pid_alive = function(pid)
+                    local h = kernel32.OpenProcess(0x1000, 0, pid)
+                    if h == nil then
+                        return false
+                    end
+                    local alive = false
+                    if kernel32.GetExitCodeProcess(h, exit_code_buf) ~= 0 and exit_code_buf[0] == 259 then
+                        path_len_buf[0] = 512
+                        if kernel32.QueryFullProcessImageNameW(h, 0, path_wbuf, path_len_buf) ~= 0 then
+                            local n = tonumber(path_len_buf[0]) or 0
+                            local start_idx = 0
+                            for i = n - 1, 0, -1 do
+                                local c = path_wbuf[i]
+                                if c == 92 or c == 47 then
+                                    start_idx = i + 1
+                                    break
+                                end
+                            end
+                            local chars = {}
+                            for i = start_idx, n - 1 do
+                                local c = path_wbuf[i]
+                                chars[#chars + 1] = (c > 0 and c < 128) and s_char(c) or "_"
+                            end
+                            alive = s_lower(t_concat(chars)):find("mpv", 1, true) ~= nil
+                        else
+                            alive = true
+                        end
+                    end
+                    kernel32.CloseHandle(h)
+                    return alive
+                end
+            end
+        else
+            local def_ok = pcall(function()
+                ffi_mod.cdef([[
+                    int kill(int pid, int sig);
+                ]])
+            end)
+            if def_ok then
+                ffi_check_pid_alive = function(pid)
+                    return ffi_mod.C.kill(pid, 0) == 0
+                end
+            end
+        end
+    end
+end
+
 local function force_take_lock()
     local wf = io.open(lock_path, "w+")
     if wf then
@@ -154,18 +223,25 @@ local function init_independent_lock()
             force_take_lock()
         elseif locked_pid == my_pid then
             is_master = true
+        elseif ffi_check_pid_alive then
+            if ffi_check_pid_alive(locked_pid) then
+                is_master = false
+            else
+                force_take_lock()
+            end
         else
-            local is_windows = os.getenv("windir") ~= nil or os.getenv("WINDIR") ~= nil
-            local args = is_windows and { "tasklist", "/FI", "PID eq " .. locked_pid }
+            local args = is_windows_os and { "tasklist", "/FI", "PID eq " .. locked_pid }
                 or { "kill", "-0", tostring(locked_pid) }
 
             mp.command_native_async(
                 { name = "subprocess", capture_stdout = true, playback_only = false, args = args },
-                function(success, res, error)
+                function(success, res)
                     local is_running = false
                     if success and res and res.status == 0 then
-                        if is_windows then
-                            is_running = res.stdout:match(tostring(locked_pid)) ~= nil
+                        if is_windows_os then
+                            local out_low = (res.stdout or ""):lower()
+                            is_running = out_low:find("mpv", 1, true) ~= nil
+                                and res.stdout:match("%f[%d]" .. tostring(locked_pid) .. "%f[%D]") ~= nil
                         else
                             is_running = true
                         end
@@ -471,8 +547,8 @@ local function get_active_external_source()
         return registered_active_source
     end
 
-    local stbx_src = mp.get_property("user-data/stbx/active-source")
-    if stbx_src and stbx_src ~= "" then
+    local stbx_src = mp.get_property_native("user-data/stbx/active-source")
+    if type(stbx_src) == "string" and stbx_src ~= "" then
         return stbx_src
     end
 
@@ -507,19 +583,40 @@ local function collect_resolvable_playlist_items()
         return {}
     end
 
+    local proxy_source_counts = {}
+    for _, item in ipairs(pl) do
+        local fn = item.filename or ""
+        if fn ~= "" and is_local_stream_url(fn) then
+            local real_url = resolve_stream_source(fn)
+            if real_url and real_url ~= "" then
+                proxy_source_counts[real_url] = (proxy_source_counts[real_url] or 0) + 1
+            end
+        end
+    end
+
     local resolved = {}
+    local seen_proxy_sources = {}
     local cur_media_title = mp.get_property("media-title")
     for _, item in ipairs(pl) do
         local fn = item.filename or ""
         if fn ~= "" and is_valid_playlist_entry(fn) then
+            local is_proxy = is_local_stream_url(fn)
             local eff_title = item.title
             if (not eff_title or eff_title == "") and item.current and cur_media_title and cur_media_title ~= "" then
                 eff_title = cur_media_title
             end
             local real_url = resolve_stream_source(fn)
             if real_url and real_url ~= "" then
-                local title = get_clean_magnet_or_filename(real_url, eff_title)
-                t_insert(resolved, { url = real_url, title = title })
+                if is_proxy and (proxy_source_counts[real_url] or 0) > 1 then
+                    if not seen_proxy_sources[real_url] then
+                        seen_proxy_sources[real_url] = true
+                        local title = get_clean_magnet_or_filename(real_url, nil)
+                        t_insert(resolved, { url = real_url, title = title })
+                    end
+                else
+                    local title = get_clean_magnet_or_filename(real_url, eff_title)
+                    t_insert(resolved, { url = real_url, title = title })
+                end
             end
         end
     end
@@ -528,14 +625,18 @@ end
 
 local last_tracked_time_pos = 0
 local last_tracked_duration = 0
+local session_last_saved_path = nil
+local pending_history_save = false
 
 local function save_history(is_idle)
     if o.save_history ~= "yes" then
         return
     end
     if is_playlist_busy and is_playlist_busy() then
+        pending_history_save = true
         return
     end
+    pending_history_save = false
     local path = mp.get_property("path")
 
     local history = get_cached_history()
@@ -544,6 +645,7 @@ local function save_history(is_idle)
         local save_path = resolve_stream_source(path)
 
         if save_path then
+            session_last_saved_path = save_path
             history.last_file = save_path
             history.is_url = save_path:find("://") ~= nil or save_path:find("magnet:%?") ~= nil
             local cur_pos = mp.get_property_number("time-pos") or last_tracked_time_pos or 0
@@ -869,19 +971,29 @@ mp.register_event("shutdown", function()
         seek_history_timer:kill()
         seek_history_timer = nil
     end
-    local history = load_json(history_file)
-    if history and not history.was_idle and last_tracked_time_pos > 0 then
-        local t_start = tonumber(o.wl_thresh_start) or 30
-        local t_end = tonumber(o.wl_thresh_end) or 120
+    if o.save_history == "yes" then
+        local cur_path = mp.get_property("path")
+        local resolved_cur = cur_path and resolve_stream_source(cur_path) or session_last_saved_path
+        local history = load_json(history_file)
         if
-            last_tracked_time_pos > t_start
-            and (last_tracked_duration <= 0 or (last_tracked_duration - last_tracked_time_pos) > t_end)
+            history
+            and not history.was_idle
+            and last_tracked_time_pos > 0
+            and resolved_cur
+            and history.last_file == resolved_cur
         then
-            history.time_pos = last_tracked_time_pos
-        else
-            history.time_pos = 0
+            local t_start = tonumber(o.wl_thresh_start) or 30
+            local t_end = tonumber(o.wl_thresh_end) or 120
+            if
+                last_tracked_time_pos > t_start
+                and (last_tracked_duration <= 0 or (last_tracked_duration - last_tracked_time_pos) > t_end)
+            then
+                history.time_pos = last_tracked_time_pos
+            else
+                history.time_pos = 0
+            end
+            save_history_json(history_file, history)
         end
-        save_history_json(history_file, history)
     end
     update_and_save_settings()
     if is_master then
@@ -1034,6 +1146,10 @@ end)
 
 mp.register_script_message("statebox-unlock-playlist", function()
     is_playlist_locked = false
+    if pending_history_save then
+        pending_history_save = false
+        save_history(false)
+    end
 end)
 
 function is_playlist_busy()
@@ -1593,12 +1709,49 @@ if o.quick_bookmarks == "yes" then
             return {}
         end
         local bms = {}
-        local content = f:read("*all")
-        f:close()
-        for start_t, title in content:gmatch("START=(%d+).-title=(.-)\n") do
-            local time_sec = tonumber(start_t) / 1000
-            t_insert(bms, { time = time_sec, time_str = format_time(time_sec), comment = title })
+        local cur_mark = nil
+        local timebase = 1000
+        for raw_line in f:lines() do
+            local line = raw_line:gsub("[\r\n]+$", "")
+            local tb_num, tb_den = line:match("^TIMEBASE=(%d+)/(%d+)")
+            if tb_num and tb_den and tonumber(tb_num) > 0 then
+                timebase = tonumber(tb_den) / tonumber(tb_num)
+            else
+                local tb = line:match("^TIMEBASE=(%d+)")
+                if tb and tonumber(tb) then
+                    timebase = tonumber(tb)
+                end
+            end
+
+            if line:match("^%[CHAPTER%]") then
+                if cur_mark and cur_mark.time ~= nil then
+                    t_insert(bms, {
+                        time = cur_mark.time,
+                        time_str = format_time(cur_mark.time),
+                        comment = cur_mark.comment or "Bookmark",
+                    })
+                end
+                cur_mark = {}
+            elseif cur_mark then
+                local start_t = line:match("^START=(%d+)")
+                if start_t then
+                    cur_mark.time = tonumber(start_t) / timebase
+                else
+                    local title = line:match("^title=(.*)")
+                    if title then
+                        cur_mark.comment = title
+                    end
+                end
+            end
         end
+        if cur_mark and cur_mark.time ~= nil then
+            t_insert(bms, {
+                time = cur_mark.time,
+                time_str = format_time(cur_mark.time),
+                comment = cur_mark.comment or "Bookmark",
+            })
+        end
+        f:close()
         return bms
     end
 
@@ -1608,6 +1761,7 @@ if o.quick_bookmarks == "yes" then
             t_insert(new_chapters, { title = bm.comment, time = bm.time })
         end
         mp.set_property_native("chapter-list", new_chapters)
+        mp.set_property_bool("user-data/stbx/external-bookmarks-active", #new_chapters > 0)
     end
 
     local pending_bm = nil
@@ -1764,6 +1918,8 @@ if o.quick_bookmarks == "yes" then
         local bms = load_vid_bookmarks()
         if #bms > 0 then
             update_chapters(bms)
+        else
+            mp.set_property_bool("user-data/stbx/external-bookmarks-active", false)
         end
     end)
 end
@@ -2021,16 +2177,15 @@ register_on_file_loaded(function()
         return
     end
 
-    if cached_duration > 0 and cached_duration < wl_min_len_num then
+    if is_local_stream_url(mp.get_property("path", "")) then
         skip_eval = true
         set_wl_state(false)
         return
     end
 
-    local pcount = mp.get_property_number("playlist-count", 1)
-    if pcount > 1 then
+    if cached_duration > 0 and cached_duration < wl_min_len_num then
         skip_eval = true
-        set_wl_state(true)
+        set_wl_state(false)
         return
     end
 
@@ -2486,34 +2641,65 @@ if o.enable_color_menu == "yes" then
             return s
         end
 
-        local conf_opacity_loaded = false
+        local conf_uosc_loaded = false
         local conf_opacity = ""
+        local conf_anim_duration = 100
+        local curtain_restore_timer = nil
 
-        local function load_base_opacity()
-            local opts = mp.get_property_native("script-opts") or {}
-            if opts["uosc-opacity"] ~= nil then
-                base_opacity = opts["uosc-opacity"]
+        local function cancel_curtain_restore()
+            if curtain_restore_timer then
+                curtain_restore_timer:kill()
+                curtain_restore_timer = nil
+            end
+        end
+
+        local function ensure_uosc_conf_loaded()
+            if conf_uosc_loaded then
                 return
             end
-
-            if not conf_opacity_loaded then
-                conf_opacity_loaded = true
-                local conf_path = mp.command_native({ "expand-path", "~~/script-opts/uosc.conf" })
-                local f = conf_path and io.open(conf_path, "r")
-                if f then
-                    for line in f:lines() do
-                        local val = line:match("^%s*opacity%s*=%s*(.-)%s*$")
-                        if val then
-                            conf_opacity = val
+            conf_uosc_loaded = true
+            local conf_path = mp.command_native({ "expand-path", "~~/script-opts/uosc.conf" })
+            local f = conf_path and io.open(conf_path, "r")
+            if f then
+                for line in f:lines() do
+                    local op_val = line:match("^%s*opacity%s*=%s*(.-)%s*$")
+                    if op_val then
+                        conf_opacity = op_val
+                    else
+                        local anim_val = line:match("^%s*animation_duration%s*=%s*(%d+)%s*$")
+                        if anim_val then
+                            conf_anim_duration = tonumber(anim_val) or 100
                         end
                     end
-                    f:close()
                 end
+                f:close()
             end
-            base_opacity = conf_opacity
+        end
+
+        local function load_base_opacity()
+            ensure_uosc_conf_loaded()
+            if not curtain_hidden then
+                local s_opts = mp.get_property_native("script-opts") or {}
+                if s_opts["uosc-opacity"] ~= nil then
+                    base_opacity = s_opts["uosc-opacity"]
+                    return
+                end
+                base_opacity = conf_opacity
+            end
+        end
+
+        local function get_uosc_anim_sec()
+            ensure_uosc_conf_loaded()
+            local s_opts = mp.get_property_native("script-opts") or {}
+            local anim_ms = tonumber(s_opts["uosc-animation_duration"]) or conf_anim_duration or 100
+            if anim_ms <= 0 then
+                return 0
+            end
+            return anim_ms / 1000
         end
 
         local function set_curtain_hidden(hide)
+            cancel_curtain_restore()
             if hide == curtain_hidden then
                 return
             end
@@ -2535,6 +2721,37 @@ if o.enable_color_menu == "yes" then
                 curtain_hidden = false
             end
         end
+
+        local function schedule_curtain_restore(extra_sec)
+            cancel_curtain_restore()
+            if not curtain_hidden then
+                return
+            end
+            local active_menu = mp.get_property_native("user-data/uosc/menu/type")
+            if type(active_menu) == "string" and active_menu ~= "" and active_menu ~= MENU_TYPE then
+                set_curtain_hidden(false)
+                return
+            end
+            local anim_sec = get_uosc_anim_sec()
+            if anim_sec <= 0 then
+                set_curtain_hidden(false)
+                return
+            end
+            local delay = anim_sec + (extra_sec or 0.02)
+            curtain_restore_timer = mp.add_timeout(delay, function()
+                curtain_restore_timer = nil
+                if not menu_open then
+                    set_curtain_hidden(false)
+                end
+            end)
+        end
+
+        mp.observe_property("user-data/uosc/menu/type", "native", function(_, active_menu)
+            if curtain_hidden and type(active_menu) == "string" and active_menu ~= "" and active_menu ~= MENU_TYPE then
+                menu_open = false
+                set_curtain_hidden(false)
+            end
+        end)
 
         local function build_menu_data()
             local items = {}
@@ -2588,6 +2805,7 @@ if o.enable_color_menu == "yes" then
         end
 
         local function open_menu()
+            cancel_curtain_restore()
             menu_open = true
             set_curtain_hidden(true)
             mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(build_menu_data()))
@@ -2598,8 +2816,8 @@ if o.enable_color_menu == "yes" then
                 return
             end
             menu_open = false
-            set_curtain_hidden(false)
             mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
+            schedule_curtain_restore(get_uosc_anim_sec() + 0.05)
         end
 
         local function toggle_menu()
@@ -2673,7 +2891,7 @@ if o.enable_color_menu == "yes" then
 
             if event.type == "close" then
                 menu_open = false
-                set_curtain_hidden(false)
+                schedule_curtain_restore()
                 return
             end
 
@@ -2719,6 +2937,7 @@ if o.enable_color_menu == "yes" then
         end)
 
         mp.register_event("shutdown", function()
+            cancel_curtain_restore()
             if curtain_hidden then
                 set_curtain_hidden(false)
             end
@@ -2762,11 +2981,12 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
         if f then
             local prefixes = { "" }
             local bind_id = 0
-            local mode = nil -- "modifiers" | "base" | "direct" | "override" | "vk"
+            local mode = nil -- "modifiers" | "base" | "shift" | "direct" | "override" | "vk"
             local current_lang_id = nil
             local bypass_override = {}
             local vk_rules = {} -- src_char -> list of { vk, dst, need_shift, last }
             local pending_base = {}
+            local pending_shift = {}
             local pending_direct = {}
 
             -- Optional Win32 keyboard helpers (only initialized on Windows when needed)
@@ -2814,21 +3034,102 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
                 return ensure_win_user32() and win_user32.GetAsyncKeyState(vk) < 0
             end
 
+            local US_VK_MAP = {
+                ["`"] = 0xC0,
+                ["-"] = 0xBD,
+                ["="] = 0xBB,
+                ["["] = 0xDB,
+                ["]"] = 0xDD,
+                ["\\"] = 0xDC,
+                [";"] = 0xBA,
+                ["'"] = 0xDE,
+                [","] = 0xBC,
+                ["."] = 0xBE,
+                ["/"] = 0xBF,
+            }
+
+            local function parse_dst_vk(dst_key)
+                local need_shift, need_ctrl, need_alt = false, false, false
+                local base = dst_key
+                while true do
+                    local mod, rest = base:match("^([%a]+)%+(.+)$")
+                    if not mod then
+                        break
+                    end
+                    local m = s_lower(mod)
+                    if m == "shift" then
+                        need_shift = true
+                    elseif m == "ctrl" then
+                        need_ctrl = true
+                    elseif m == "alt" then
+                        need_alt = true
+                    end
+                    base = rest
+                end
+                local vk = nil
+                if #base == 1 then
+                    local b = string.byte(base)
+                    if b >= 65 and b <= 90 then
+                        need_shift = true
+                        vk = b
+                    elseif b >= 97 and b <= 122 then
+                        vk = b - 32
+                    elseif b >= 48 and b <= 57 then
+                        vk = b
+                    else
+                        vk = US_VK_MAP[base]
+                    end
+                end
+                return vk, need_shift, need_ctrl, need_alt
+            end
+
+            local function dispatch_underlying_binding(src_key, self_name)
+                local bindings = mp.get_property_native("input-bindings") or {}
+                local best_cmd = nil
+                local best_prio = -1
+                local self_tag = "/" .. self_name
+                for _, b in ipairs(bindings) do
+                    local prio = tonumber(b.priority) or -1
+                    local cmd = b.cmd
+                    if b.key == src_key and prio >= 0 and type(cmd) == "string" and not cmd:find(self_tag, 1, true) then
+                        if prio >= best_prio then
+                            best_prio = prio
+                            best_cmd = cmd
+                        end
+                    end
+                end
+                if best_cmd then
+                    local clean_cmd = best_cmd:gsub("^nonscalable%s+", "")
+                    if clean_cmd ~= "" and clean_cmd ~= "ignore" then
+                        mp.command(clean_cmd)
+                    end
+                end
+            end
+
             local function bind_override(src_key, dst_key, lang_id)
                 bind_id = bind_id + 1
                 local name = "_sb_kl_ov_" .. bind_id
+                local target_vk, need_shift, need_ctrl, need_alt = parse_dst_vk(dst_key)
                 local function handler()
                     if bypass_override[src_key] then
                         bypass_override[src_key] = nil
-                    elseif not mp.get_property_bool("input-ime", false) and is_win_primary_lang(lang_id) then
-                        mp.commandv("keypress", dst_key)
+                        dispatch_underlying_binding(src_key, name)
                         return
                     end
-                    mp.remove_key_binding(name)
-                    mp.commandv("keypress", src_key)
-                    mp.add_timeout(0.02, function()
-                        mp.add_forced_key_binding(src_key, name, handler, { repeatable = true })
-                    end)
+                    if not mp.get_property_bool("input-ime", false) and is_win_primary_lang(lang_id) then
+                        local vk_matched = true
+                        if target_vk then
+                            vk_matched = is_vk_down(target_vk)
+                                and (is_vk_down(0x10) == need_shift)
+                                and (is_vk_down(0x11) == need_ctrl)
+                                and (is_vk_down(0x12) == need_alt)
+                        end
+                        if vk_matched then
+                            mp.commandv("keypress", dst_key)
+                            return
+                        end
+                    end
+                    dispatch_underlying_binding(src_key, name)
                 end
                 mp.add_forced_key_binding(src_key, name, handler, { repeatable = true })
             end
@@ -2845,11 +3146,14 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
                         else
                             local ov_name = sec_low:match("^([^:]+):override$")
                             local vk_name = sec_low:match("^([^:]+):vk$")
-                            local dir_name = sec_low:match("^([^:]+):shift$") or sec_low:match("^([^:]+):direct$")
+                            local sh_name = sec_low:match("^([^:]+):shift$")
+                            local dir_name = sec_low:match("^([^:]+):direct$")
                             if ov_name then
                                 mode = active[ov_name] and "override" or nil
                             elseif vk_name then
                                 mode = active[vk_name] and "vk" or nil
+                            elseif sh_name then
+                                mode = active[sh_name] and "shift" or nil
                             elseif dir_name then
                                 mode = active[dir_name] and "direct" or nil
                             else
@@ -2897,6 +3201,11 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
                                 end
                             end
                         end
+                    elseif mode == "shift" then
+                        local src_key, dst_key = trimmed:match("^(.-)=(.+)$")
+                        if src_key and src_key ~= "" and dst_key and dst_key ~= "" then
+                            t_insert(pending_shift, { src = src_key, dst = dst_key })
+                        end
                     elseif mode == "direct" then
                         local src_key, dst_key = trimmed:match("^(.-)=(.+)$")
                         if src_key and src_key ~= "" and dst_key and dst_key ~= "" then
@@ -2912,11 +3221,11 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
             end
             f:close()
 
-            local function try_vk_rules(rules, pref)
+            local function try_vk_rules(rules, pref, force_shift)
                 if not rules then
                     return false
                 end
-                local shift_down = is_vk_down(0x10)
+                local shift_down = force_shift or is_vk_down(0x10)
                 for _, rule in ipairs(rules) do
                     if rule.need_shift == shift_down and is_vk_down(rule.vk) then
                         local now = mp.get_time()
@@ -2937,12 +3246,30 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
                 local target = entry.dst
                 bind_id = bind_id + 1
                 mp.add_key_binding(entry.src, "_sb_kl_" .. bind_id, function()
-                    if try_vk_rules(rules, "") then
+                    if try_vk_rules(rules, "", false) then
                         return
                     end
                     bypass_override[target] = true
                     mp.commandv("keypress", target)
                 end, { repeatable = true })
+            end
+
+            for _, entry in ipairs(pending_shift) do
+                local rules = vk_rules[entry.src]
+                for _, prefix in ipairs(prefixes) do
+                    if not s_lower(prefix):find("shift", 1, true) then
+                        bind_id = bind_id + 1
+                        local target = prefix .. entry.dst
+                        local pref = prefix
+                        mp.add_key_binding(prefix .. entry.src, "_sb_kl_" .. bind_id, function()
+                            if try_vk_rules(rules, pref, true) then
+                                return
+                            end
+                            bypass_override[target] = true
+                            mp.commandv("keypress", target)
+                        end, { repeatable = true })
+                    end
+                end
             end
 
             for _, entry in ipairs(pending_base) do
@@ -2952,7 +3279,7 @@ if o.keyboard_layout and o.keyboard_layout ~= "" and s_lower(o.keyboard_layout) 
                     local target = prefix .. entry.dst
                     local pref = prefix
                     mp.add_key_binding(prefix .. entry.src, "_sb_kl_" .. bind_id, function()
-                        if try_vk_rules(rules, pref) then
+                        if try_vk_rules(rules, pref, false) then
                             return
                         end
                         bypass_override[target] = true
